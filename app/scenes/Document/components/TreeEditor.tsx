@@ -1866,7 +1866,11 @@ function TreeEditorInner({
                 )}
               </NodeBox>
 
-              {!readOnly && isPinned(node) && (
+              {/* Shown on hover or selection only: in a hand-placed map every
+                  node is pinned, and permanent badges would clutter it. */}
+              {!readOnly &&
+                isPinned(node) &&
+                (hoveredId === id || isSelected) && (
                 <PinBadge
                   title={
                     node.offset
