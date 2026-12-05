@@ -78,8 +78,12 @@ type TreeData = {
   links?: TreeLink[];
   bgColor?: string;
   /** Global connector style for every arrow on this canvas. */
-  arrowStyle?: "elbow" | "curved";
+  arrowStyle?: ArrowStyle;
+  /** Automatic layout: a tidy left-to-right tree, or a radial flower. */
+  layout?: "tree" | "flower";
 };
+
+type ArrowStyle = "elbow" | "curved" | "straight";
 
 type Props = {
   document: Document;
@@ -99,6 +103,19 @@ const SNAP_AUTO_PX = 14;
 /** Minimum gap between two nodes for an edge to use their facing sides. */
 const ARROW_CLEARANCE = 48;
 const GUIDE_COLOR = "#8fb3ff";
+/** Lowest zoom, low enough to fit a large flower on screen. */
+const MIN_ZOOM = 0.05;
+
+const NEXT_ARROW_STYLE: Record<ArrowStyle, ArrowStyle> = {
+  elbow: "curved",
+  curved: "straight",
+  straight: "elbow",
+};
+const ARROW_STYLE_ICONS: Record<ArrowStyle, string> = {
+  elbow: "⌐",
+  curved: "∿",
+  straight: "╱",
+};
 
 const STATUSES: Record<TreeStatus, { labelKey: string; color: string }> = {
   not_started: { labelKey: "Not started", color: "#6b7280" },
@@ -204,6 +221,7 @@ function normalize(data: unknown): TreeData | null {
       links,
       bgColor: d.bgColor,
       arrowStyle: d.arrowStyle,
+      layout: d.layout,
     });
   }
   if (d.rootId && d.nodes[d.rootId]) {
@@ -213,6 +231,7 @@ function normalize(data: unknown): TreeData | null {
       links,
       bgColor: d.bgColor,
       arrowStyle: d.arrowStyle,
+      layout: d.layout,
     });
   }
   return null;
@@ -385,8 +404,11 @@ function routeEdge(
   aSide: Side,
   pb: Point,
   bSide: Side,
-  style: "elbow" | "curved"
+  style: ArrowStyle
 ): string {
+  if (style === "straight") {
+    return straightEdge(pa, pb);
+  }
   const a = anchor(pa, aSide);
   const b = anchor(pb, bSide);
   if (style === "curved") {
@@ -409,6 +431,29 @@ function routeEdge(
     mid = `L ${ea.x} ${eb.y}`;
   }
   return `M ${a.x} ${a.y} L ${ea.x} ${ea.y} ${mid} L ${eb.x} ${eb.y} L ${b.x} ${b.y}`;
+}
+
+/**
+ * Straight edge along the line joining the two node centres, cut where it
+ * leaves each node rectangle so the arrowhead stays visible. Used by the
+ * flower layout, where arrows radiate from the centre.
+ */
+function straightEdge(pa: Point, pb: Point): string {
+  const a = centerOf(pa);
+  const b = centerOf(pb);
+  const vx = b.x - a.x;
+  const vy = b.y - a.y;
+  // Fraction of the centre-to-centre vector that lies inside one rectangle.
+  const inside = Math.min(
+    vx ? NODE_W / 2 / Math.abs(vx) : Infinity,
+    vy ? NODE_H / 2 / Math.abs(vy) : Infinity
+  );
+  if (!(inside < 0.5)) {
+    return `M ${a.x} ${a.y} L ${b.x} ${b.y}`;
+  }
+  return `M ${a.x + vx * inside} ${a.y + vy * inside} L ${b.x - vx * inside} ${
+    b.y - vy * inside
+  }`;
 }
 
 /**
@@ -668,17 +713,198 @@ function snapAxis(
   return best;
 }
 
+/** Clearance kept between two neighbouring nodes of a flower, per axis. */
+const FLOWER_GX = 40;
+const FLOWER_GY = 26;
+/** Extra room between two rings of a flower, for the arrows. */
+const FLOWER_RING_GAP = 60;
+/** Horizontal room between two flowers (separate trees). */
+const FLOWER_GAP = 240;
+/** A crowded ring may stagger its nodes over up to this many sub-rings. */
+const FLOWER_SUBRINGS = 3;
+
 /**
- * Two-pass layout: a tidy auto-layout, then per-node manual offsets applied
- * cumulatively down the tree so moving a node carries its whole sub-tree.
- * Positions are absolute and stable — the canvas never re-anchors content to
- * fit the viewport when a node moves.
+ * Distance two node centres need along direction `t` (radians) for their
+ * boxes to clear each other: nodes are wide and flat, so side by side they
+ * need far more room than stacked.
+ */
+function clearance(t: number): number {
+  const c = Math.abs(Math.cos(t));
+  const s = Math.abs(Math.sin(t));
+  return Math.min(
+    c > 1e-6 ? (NODE_W + FLOWER_GX) / c : Infinity,
+    s > 1e-6 ? (NODE_H + FLOWER_GY) / s : Infinity
+  );
+}
+
+const crowds = (p: Point, q: Point) =>
+  Math.abs(p.x - q.x) < NODE_W + FLOWER_GX / 2 &&
+  Math.abs(p.y - q.y) < NODE_H + FLOWER_GY / 2;
+
+/**
+ * Places one ring of a flower (node ids sorted by angle) at radius `base`,
+ * letting each node step out to the next of `k` staggered sub-rings when its
+ * spot is taken. Returns null when `k` sub-rings are not enough at `base`.
+ */
+function placeRing(
+  ids: string[],
+  angle: Record<string, number>,
+  base: number,
+  inner: Point[],
+  k: number
+): { centers: Positions; far: number } | null {
+  const centers: Positions = {};
+  const placed: Point[] = [];
+  let far = base;
+  for (const id of ids) {
+    const t = angle[id];
+    const step = clearance(t);
+    let spot: Point | null = null;
+    for (let s = 0; s < k && !spot; s++) {
+      const r = base + s * step;
+      const p = { x: r * Math.cos(t), y: r * Math.sin(t) };
+      if (!placed.some((q) => crowds(p, q)) && !inner.some((q) => crowds(p, q))) {
+        spot = p;
+        far = Math.max(far, r);
+      }
+    }
+    if (!spot) {
+      return null;
+    }
+    placed.push(spot);
+    centers[id] = spot;
+  }
+  return { centers, far };
+}
+
+/**
+ * Finds the most compact placement of one ring: the smallest radius from
+ * `base` at which the nodes fit, using sub-rings only when they actually
+ * bring the ring closer to the centre.
+ */
+function placeRingCompact(
+  ids: string[],
+  angle: Record<string, number>,
+  base: number,
+  inner: Point[]
+): { centers: Positions; far: number } {
+  let best: { centers: Positions; far: number } | null = null;
+  for (let k = 1; k <= Math.min(FLOWER_SUBRINGS, ids.length); k++) {
+    let r = base;
+    let res = placeRing(ids, angle, r, inner, k);
+    // Node angles are always distinct, so a large enough ring always fits;
+    // the cap only guards against pathological input.
+    for (let n = 0; !res && n < 400; n++) {
+      r = Math.max(r + 20, r * 1.03);
+      res = placeRing(ids, angle, r, inner, k);
+    }
+    if (res && (!best || res.far < best.far - 1)) {
+      best = res;
+    }
+  }
+  return best ?? { centers: {}, far: base };
+}
+
+/**
+ * Radial ("flower") layout of the tree rooted at `rootId`, as node centres
+ * around the root at (0, 0). Every node owns an angular wedge proportional to
+ * its number of leaves, so branches never interleave, and each depth forms a
+ * ring around the previous one.
+ */
+function flowerCenters(tree: TreeData, rootId: string): Positions {
+  const kidsOf = (id: string) => {
+    const node = tree.nodes[id];
+    return !node || node.collapsed
+      ? []
+      : node.children.filter((c) => tree.nodes[c]);
+  };
+  const leaves: Record<string, number> = {};
+  const countLeaves = (id: string): number => {
+    const kids = kidsOf(id);
+    leaves[id] = kids.length
+      ? kids.reduce((sum, c) => sum + countLeaves(c), 0)
+      : 1;
+    return leaves[id];
+  };
+  countLeaves(rootId);
+
+  const angle: Record<string, number> = {};
+  const rings: string[][] = [];
+  const assign = (id: string, a0: number, a1: number, depth: number) => {
+    const kids = kidsOf(id);
+    const total = kids.reduce((sum, c) => sum + leaves[c], 0);
+    let a = a0;
+    kids.forEach((c) => {
+      const span = ((a1 - a0) * leaves[c]) / total;
+      angle[c] = a + span / 2;
+      if (!rings[depth]) {
+        rings[depth] = [];
+      }
+      rings[depth].push(c);
+      assign(c, a, a + span, depth + 1);
+      a += span;
+    });
+  };
+  // The first branch points straight up, the others follow clockwise.
+  assign(rootId, -Math.PI / 2, (3 * Math.PI) / 2, 0);
+
+  const centers: Positions = { [rootId]: { x: 0, y: 0 } };
+  let inner: Point[] = [centers[rootId]];
+  let outer = 0;
+  let prevStep = NODE_H + FLOWER_GY;
+  rings.forEach((ring) => {
+    const ids = [...ring].sort((a, b) => angle[a] - angle[b]);
+    const step = Math.max(...ids.map((id) => clearance(angle[id])));
+    const base = outer + step / 2 + prevStep / 2 + FLOWER_RING_GAP;
+    const res = placeRingCompact(ids, angle, base, inner);
+    Object.assign(centers, res.centers);
+    inner = Object.values(res.centers);
+    outer = res.far;
+    prevStep = step;
+  });
+  return centers;
+}
+
+/**
+ * Automatic positions (top-left corners) of every visible node in flower
+ * mode: one flower per tree, side by side, roots on one horizontal line.
+ */
+function flowerBase(tree: TreeData): Positions {
+  const base: Positions = {};
+  let cursor = 0;
+  let first = true;
+  tree.rootIds.forEach((rootId) => {
+    if (!tree.nodes[rootId]) {
+      return;
+    }
+    const centers = flowerCenters(tree, rootId);
+    const ids = Object.keys(centers);
+    const minX = Math.min(...ids.map((id) => centers[id].x));
+    // The first root sits at the origin, the next flowers to its right.
+    const dx = first ? 0 : cursor - minX + NODE_W / 2;
+    let maxX = -Infinity;
+    ids.forEach((id) => {
+      const x = centers[id].x + dx - NODE_W / 2;
+      base[id] = { x, y: centers[id].y - NODE_H / 2 };
+      maxX = Math.max(maxX, x);
+    });
+    cursor = maxX + NODE_W + FLOWER_GAP;
+    first = false;
+  });
+  return base;
+}
+
+/**
+ * Two-pass layout: an automatic layout (tidy tree or flower), then per-node
+ * manual offsets applied cumulatively down the tree so moving a node carries
+ * its whole sub-tree. Positions are absolute and stable — the canvas never
+ * re-anchors content to fit the viewport when a node moves.
  */
 function computeLayout(tree: TreeData): {
   positions: Positions;
   bounds: { minX: number; minY: number; maxX: number; maxY: number };
 } {
-  const base: Positions = {};
+  const base: Positions = tree.layout === "flower" ? flowerBase(tree) : {};
   let leaf = 0;
 
   const walk = (id: string, depth: number): number => {
@@ -701,12 +927,14 @@ function computeLayout(tree: TreeData): {
     base[id] = { x, y };
     return y;
   };
-  tree.rootIds.forEach((rootId) => {
-    if (tree.nodes[rootId]) {
-      walk(rootId, 0);
-      leaf += TREE_GAP;
-    }
-  });
+  if (tree.layout !== "flower") {
+    tree.rootIds.forEach((rootId) => {
+      if (tree.nodes[rootId]) {
+        walk(rootId, 0);
+        leaf += TREE_GAP;
+      }
+    });
+  }
 
   // Cumulative manual displacements: a node's pin, plus the displacement of
   // its parent's children block.
@@ -1011,6 +1239,27 @@ function TreeEditorInner({
     return changed ? { ...tree, nodes } : null;
   }, [tree]);
 
+  /**
+   * The same tree in the other automatic layout (tree or flower). Every node
+   * is unpinned: manual positions were relative to the old layout and would
+   * land at random spots in the new one.
+   */
+  const switchedLayoutTree = React.useMemo((): TreeData => {
+    const toFlower = tree.layout !== "flower";
+    const nodes: Record<string, TreeNode> = {};
+    Object.keys(tree.nodes).forEach((id) => {
+      nodes[id] = unpin(tree.nodes[id]);
+    });
+    const style = tree.arrowStyle ?? "elbow";
+    return {
+      ...tree,
+      nodes,
+      layout: toFlower ? "flower" : "tree",
+      // Elbows read badly around a circle, straight lines badly in columns.
+      arrowStyle: toFlower ? "straight" : style === "straight" ? "elbow" : style,
+    };
+  }, [tree]);
+
   const pendingFitRef = React.useRef(false);
 
   // Hovering a tidy action previews the layout it would produce (ghost
@@ -1092,14 +1341,14 @@ function TreeEditorInner({
     const factor = e.deltaY < 0 ? 1.1 : 1 / 1.1;
     setView((v) => ({
       ...v,
-      scale: Math.min(2.5, Math.max(0.15, v.scale * factor)),
+      scale: Math.min(2.5, Math.max(MIN_ZOOM, v.scale * factor)),
     }));
   };
 
   const zoomBy = (factor: number) =>
     setView((v) => ({
       ...v,
-      scale: Math.min(2.5, Math.max(0.15, v.scale * factor)),
+      scale: Math.min(2.5, Math.max(MIN_ZOOM, v.scale * factor)),
     }));
 
   const { positions, bounds } = React.useMemo(
@@ -1118,7 +1367,7 @@ function TreeEditorInner({
     const vh = el.clientHeight;
     const bw = bounds.maxX - bounds.minX + NODE_W + 80;
     const bh = bounds.maxY - bounds.minY + NODE_H + 80;
-    const scale = Math.max(0.15, Math.min(vw / bw, vh / bh, 1) * 0.95);
+    const scale = Math.max(MIN_ZOOM, Math.min(vw / bw, vh / bh, 1) * 0.95);
     setView({
       x: (vw - bw * scale) / 2 - (bounds.minX - 40) * scale,
       y: (vh - bh * scale) / 2 - (bounds.minY - 40) * scale,
@@ -1585,7 +1834,7 @@ function TreeEditorInner({
   // ---- render --------------------------------------------------------------
 
   const bg = tree.bgColor || DEFAULT_BG;
-  const arrowStyle: "elbow" | "curved" = tree.arrowStyle ?? "elbow";
+  const arrowStyle: ArrowStyle = tree.arrowStyle ?? "elbow";
   // The whole world is zoomed with a CSS transform, which SVG's
   // non-scaling-stroke cannot undo; overlay strokes are divided by the zoom
   // so guides keep a constant on-screen thickness.
@@ -2077,6 +2326,23 @@ function TreeEditorInner({
             ⊞
           </Btn>
           <Btn
+            title={
+              tree.layout === "flower"
+                ? t("Tree layout (resets manual positions)")
+                : t("Flower layout (resets manual positions)")
+            }
+            $active={tree.layout === "flower"}
+            onMouseEnter={() => !drag && setPreviewTree(switchedLayoutTree)}
+            onMouseLeave={() => setPreviewTree(null)}
+            onClick={() => {
+              setPreviewTree(null);
+              pendingFitRef.current = true;
+              commit(switchedLayoutTree);
+            }}
+          >
+            ✿
+          </Btn>
+          <Btn
             title={t(
               "Snap to guides (hold Alt or Ctrl while dragging to bypass; Esc cancels a drag)"
             )}
@@ -2091,11 +2357,11 @@ function TreeEditorInner({
             onClick={() =>
               commit({
                 ...tree,
-                arrowStyle: arrowStyle === "elbow" ? "curved" : "elbow",
+                arrowStyle: NEXT_ARROW_STYLE[arrowStyle],
               })
             }
           >
-            {arrowStyle === "elbow" ? "⌐" : "∿"}
+            {ARROW_STYLE_ICONS[arrowStyle]}
           </Btn>
           <ColorInput
             type="color"
