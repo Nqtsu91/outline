@@ -763,7 +763,9 @@ function placeRing(
     for (let s = 0; s < k && !spot; s++) {
       const r = base + s * step;
       const p = { x: r * Math.cos(t), y: r * Math.sin(t) };
-      if (!placed.some((q) => crowds(p, q)) && !inner.some((q) => crowds(p, q))) {
+      const taken =
+        placed.some((q) => crowds(p, q)) || inner.some((q) => crowds(p, q));
+      if (!taken) {
         spot = p;
         far = Math.max(far, r);
       }
@@ -1250,13 +1252,18 @@ function TreeEditorInner({
     Object.keys(tree.nodes).forEach((id) => {
       nodes[id] = unpin(tree.nodes[id]);
     });
-    const style = tree.arrowStyle ?? "elbow";
+    // Elbows read badly around a circle, straight lines badly in columns.
+    let arrowStyle: ArrowStyle = tree.arrowStyle ?? "elbow";
+    if (toFlower) {
+      arrowStyle = "straight";
+    } else if (arrowStyle === "straight") {
+      arrowStyle = "elbow";
+    }
     return {
       ...tree,
       nodes,
       layout: toFlower ? "flower" : "tree",
-      // Elbows read badly around a circle, straight lines badly in columns.
-      arrowStyle: toFlower ? "straight" : style === "straight" ? "elbow" : style,
+      arrowStyle,
     };
   }, [tree]);
 
