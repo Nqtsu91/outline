@@ -48,6 +48,67 @@ import { safeEqual } from "@server/utils/crypto";
 
 const router = new Router();
 
+/**
+ * Lists the workspace's published public shares, for the landing page shown
+ * to visitors who are not signed in. Only shares that would open through a
+ * public link are listed: published, not revoked, sharing allowed on the
+ * workspace and on the collection, nothing archived or deleted.
+ */
+router.post(
+  "shares.public",
+  rateLimiter(RateLimiterStrategy.OneHundredPerMinute),
+  async (ctx: APIContext) => {
+    const team = await getTeamFromContext(ctx, { includeStateCookie: false });
+    if (!team || !team.sharing || team.suspendedAt) {
+      ctx.body = { data: [] };
+      return;
+    }
+
+    const shares = await Share.findAll({
+      where: {
+        teamId: team.id,
+        published: true,
+        revokedAt: { [Op.is]: null },
+      },
+      order: [["createdAt", "ASC"]],
+    });
+
+    const data = [];
+    for (const share of shares) {
+      const { collection, document } = share;
+      let parent = collection;
+      if (!parent && document?.collectionId) {
+        parent = await Collection.findByPk(document.collectionId);
+      }
+      const visible = collection
+        ? !collection.archivedAt && !collection.deletedAt && collection.sharing
+        : !!document &&
+          !document.archivedAt &&
+          !document.deletedAt &&
+          !document.isTrialImport &&
+          (!document.collectionId || !!parent?.sharing);
+      if (!visible || (parent && (parent.archivedAt || parent.deletedAt))) {
+        continue;
+      }
+
+      data.push({
+        id: share.id,
+        url: share.domain
+          ? `https://${share.domain}`
+          : `/s/${share.urlId || share.id}`,
+        title: share.title || collection?.name || document?.title || "",
+        description: collection?.description ?? null,
+        icon: collection ? collection.icon : document?.icon ?? null,
+        color: collection ? collection.color : document?.color ?? null,
+        iconUrl: share.iconUrl ?? null,
+        type: collection ? "collection" : "document",
+      });
+    }
+
+    ctx.body = { data };
+  }
+);
+
 router.post(
   "shares.info",
   auth({ optional: true }),

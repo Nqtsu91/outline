@@ -1771,5 +1771,8 @@
   "Hide completed": "Hide completed",
   "Write a caption": "Write a caption",
   "Add title": "Add title",
-  "Add content": "Add content"
+  "Add content": "Add content",
+  "Sign in": "Sign in",
+  "Public documentation": "Public documentation",
+  "Browse the documentation published by {{ teamName }}.": "Browse the documentation published by {{ teamName }}."
 }

@@ -1752,5 +1752,8 @@
   "Double click to edit": "Double-cliquer pour éditer",
   "Open": "Ouvrir",
   "Loading": "Chargement",
-  "Error loading data": "Erreur de chargement des données"
+  "Error loading data": "Erreur de chargement des données",
+  "Sign in": "Se connecter",
+  "Public documentation": "Documentation publique",
+  "Browse the documentation published by {{ teamName }}.": "Parcourez la documentation publiée par {{ teamName }}."
 }

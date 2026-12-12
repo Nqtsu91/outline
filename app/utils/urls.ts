@@ -84,7 +84,14 @@ export const isAllowedLoginRedirect = (input: string) => {
   }
 
   return (
-    !["/", "/create", "/home", "/logout", "/desktop-redirect"].includes(path) &&
+    ![
+      "/",
+      "/create",
+      "/home",
+      "/login",
+      "/logout",
+      "/desktop-redirect",
+    ].includes(path) &&
     !path.startsWith("/auth/") &&
     !path.startsWith("/s/")
   );
