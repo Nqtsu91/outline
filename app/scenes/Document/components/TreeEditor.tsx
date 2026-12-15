@@ -713,105 +713,149 @@ function snapAxis(
   return best;
 }
 
-/** Clearance kept between two neighbouring nodes of a flower, per axis. */
-const FLOWER_GX = 40;
-const FLOWER_GY = 26;
-/** Extra room between two rings of a flower, for the arrows. */
-const FLOWER_RING_GAP = 60;
+/** Radius of the circle enclosing one node, with a small margin. */
+const ORBIT_NODE_R = Math.hypot(NODE_W / 2, NODE_H / 2) + 10;
+/** Gap kept between two neighbouring sub-branch circles. */
+const ORBIT_GAP = 16;
+/** Angle over which a node spreads its children, facing away from its parent. */
+const ORBIT_OPEN = (240 * Math.PI) / 180;
 /** Horizontal room between two flowers (separate trees). */
 const FLOWER_GAP = 240;
-/** A crowded ring may stagger its nodes over up to this many sub-rings. */
-const FLOWER_SUBRINGS = 3;
+const TAU = Math.PI * 2;
 
 /**
- * Distance two node centres need along direction `t` (radians) for their
- * boxes to clear each other: nodes are wide and flat, so side by side they
- * need far more room than stacked.
+ * Smallest angle, seen from their parent, between two sub-branch circles of
+ * radius `ri` and `rj` whose centres sit at distance `di` and `dj`, so that
+ * the circles do not touch. Null when no angle is enough.
  */
-function clearance(t: number): number {
-  const c = Math.abs(Math.cos(t));
-  const s = Math.abs(Math.sin(t));
-  return Math.min(
-    c > 1e-6 ? (NODE_W + FLOWER_GX) / c : Infinity,
-    s > 1e-6 ? (NODE_H + FLOWER_GY) / s : Infinity
+function orbitAngle(
+  di: number,
+  ri: number,
+  dj: number,
+  rj: number
+): number | null {
+  const s = ri + rj + ORBIT_GAP;
+  const c = (di * di + dj * dj - s * s) / (2 * di * dj);
+  if (c >= 1) {
+    return 0;
+  }
+  if (c <= -1) {
+    return null;
+  }
+  return Math.acos(c);
+}
+
+type Cluster = {
+  /** Node centres, the cluster's root at the origin, growing towards +x. */
+  points: Positions;
+  /** Centre of the enclosing circle, on the +x axis. */
+  offset: number;
+  /** Radius of the enclosing circle. */
+  radius: number;
+};
+
+/**
+ * Lays out the sub-tree of `id` as a cluster, the way skill trees do: the
+ * children orbit their parent, each child's whole sub-tree kept inside its
+ * own circle, so branches never cross or interleave. Every child sits just
+ * far enough to clear the parent and its neighbours; small branches stay
+ * close while a large one only pushes itself out.
+ */
+function cluster(
+  id: string,
+  isRoot: boolean,
+  kidsOf: (id: string) => string[]
+): Cluster {
+  const kids = kidsOf(id);
+  if (!kids.length) {
+    return { points: { [id]: { x: 0, y: 0 } }, offset: 0, radius: ORBIT_NODE_R };
+  }
+  const subs = kids.map((c) => cluster(c, false, kidsOf));
+  const n = kids.length;
+  const avail = isRoot ? TAU : ORBIT_OPEN;
+  const off = subs.map((sub) => sub.offset);
+  const rad = subs.map((sub) => sub.radius);
+  let dist = subs.map((sub) =>
+    Math.max(
+      2 * ORBIT_NODE_R + ORBIT_GAP,
+      ORBIT_NODE_R + sub.radius - sub.offset + ORBIT_GAP
+    )
   );
-}
+  const centre = () => dist.map((d, k) => d + off[k]);
+  const stepsFor = (c: number[]) =>
+    kids.slice(1).map((_, k) => orbitAngle(c[k], rad[k], c[k + 1], rad[k + 1]));
 
-const crowds = (p: Point, q: Point) =>
-  Math.abs(p.x - q.x) < NODE_W + FLOWER_GX / 2 &&
-  Math.abs(p.y - q.y) < NODE_H + FLOWER_GY / 2;
-
-/**
- * Places one ring of a flower (node ids sorted by angle) at radius `base`,
- * letting each node step out to the next of `k` staggered sub-rings when its
- * spot is taken. Returns null when `k` sub-rings are not enough at `base`.
- */
-function placeRing(
-  ids: string[],
-  angle: Record<string, number>,
-  base: number,
-  inner: Point[],
-  k: number
-): { centers: Positions; far: number } | null {
-  const centers: Positions = {};
-  const placed: Point[] = [];
-  let far = base;
-  for (const id of ids) {
-    const t = angle[id];
-    const step = clearance(t);
-    let spot: Point | null = null;
-    for (let s = 0; s < k && !spot; s++) {
-      const r = base + s * step;
-      const p = { x: r * Math.cos(t), y: r * Math.sin(t) };
-      const taken =
-        placed.some((q) => crowds(p, q)) || inner.some((q) => crowds(p, q));
-      if (!taken) {
-        spot = p;
-        far = Math.max(far, r);
-      }
+  // Push the children out, the nearest first, until they fit side by side.
+  for (let iter = 0; iter < 2000; iter++) {
+    const c = centre();
+    const angles = stepsFor(c);
+    if (isRoot && n > 1) {
+      angles.push(orbitAngle(c[n - 1], rad[n - 1], c[0], rad[0]));
     }
-    if (!spot) {
-      return null;
+    if (!isRoot) {
+      angles.push(Math.asin(Math.min(1, rad[0] / c[0])));
+      angles.push(Math.asin(Math.min(1, rad[n - 1] / c[n - 1])));
     }
-    placed.push(spot);
-    centers[id] = spot;
-  }
-  return { centers, far };
-}
-
-/**
- * Finds the most compact placement of one ring: the smallest radius from
- * `base` at which the nodes fit, using sub-rings only when they actually
- * bring the ring closer to the centre.
- */
-function placeRingCompact(
-  ids: string[],
-  angle: Record<string, number>,
-  base: number,
-  inner: Point[]
-): { centers: Positions; far: number } {
-  let best: { centers: Positions; far: number } | null = null;
-  for (let k = 1; k <= Math.min(FLOWER_SUBRINGS, ids.length); k++) {
-    let r = base;
-    let res = placeRing(ids, angle, r, inner, k);
-    // Node angles are always distinct, so a large enough ring always fits;
-    // the cap only guards against pathological input.
-    for (let n = 0; !res && n < 400; n++) {
-      r = Math.max(r + 20, r * 1.03);
-      res = placeRing(ids, angle, r, inner, k);
+    if (
+      angles.every((a) => a !== null) &&
+      (angles as number[]).reduce((sum, a) => sum + a, 0) <= avail
+    ) {
+      break;
     }
-    if (res && (!best || res.far < best.far - 1)) {
-      best = res;
+    const nearest = Math.min(...dist);
+    const spread = Math.max(...dist) - nearest;
+    dist = dist.map((d) => Math.max(d, nearest * 1.06));
+    if (spread < 1e-6) {
+      dist = dist.map((d) => d * 1.04);
     }
   }
-  return best ?? { centers: {}, far: base };
+
+  const c = centre();
+  const steps = stepsFor(c).map((a) => a ?? Math.PI);
+  const total = steps.reduce((sum, a) => sum + a, 0);
+  let angle: number;
+  let extra = 0;
+  if (isRoot) {
+    // The first branch points straight up, the others follow clockwise,
+    // spare room shared evenly between them.
+    const wrap = n > 1 ? (orbitAngle(c[n - 1], rad[n - 1], c[0], rad[0]) ?? 0) : 0;
+    extra = Math.max(0, TAU - total - wrap) / n;
+    angle = -Math.PI / 2;
+  } else {
+    angle = -total / 2;
+  }
+
+  const points: Positions = { [id]: { x: 0, y: 0 } };
+  kids.forEach((_, k) => {
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    const sub = subs[k].points;
+    Object.keys(sub).forEach((sid) => {
+      const p = sub[sid];
+      points[sid] = {
+        x: dist[k] * cos + p.x * cos - p.y * sin,
+        y: dist[k] * sin + p.x * sin + p.y * cos,
+      };
+    });
+    if (k < steps.length) {
+      angle += steps[k] + extra;
+    }
+  });
+
+  if (isRoot) {
+    return { points, offset: 0, radius: 0 };
+  }
+  const all = Object.values(points);
+  const xs = all.map((p) => p.x);
+  const offset = (Math.min(...xs) + Math.max(...xs)) / 2;
+  const radius =
+    Math.max(...all.map((p) => Math.hypot(p.x - offset, p.y))) + ORBIT_NODE_R;
+  return { points, offset, radius };
 }
 
 /**
  * Radial ("flower") layout of the tree rooted at `rootId`, as node centres
- * around the root at (0, 0). Every node owns an angular wedge proportional to
- * its number of leaves, so branches never interleave, and each depth forms a
- * ring around the previous one.
+ * around the root at (0, 0): a constellation of clusters, as in a skill tree.
  */
 function flowerCenters(tree: TreeData, rootId: string): Positions {
   const kidsOf = (id: string) => {
@@ -820,51 +864,7 @@ function flowerCenters(tree: TreeData, rootId: string): Positions {
       ? []
       : node.children.filter((c) => tree.nodes[c]);
   };
-  const leaves: Record<string, number> = {};
-  const countLeaves = (id: string): number => {
-    const kids = kidsOf(id);
-    leaves[id] = kids.length
-      ? kids.reduce((sum, c) => sum + countLeaves(c), 0)
-      : 1;
-    return leaves[id];
-  };
-  countLeaves(rootId);
-
-  const angle: Record<string, number> = {};
-  const rings: string[][] = [];
-  const assign = (id: string, a0: number, a1: number, depth: number) => {
-    const kids = kidsOf(id);
-    const total = kids.reduce((sum, c) => sum + leaves[c], 0);
-    let a = a0;
-    kids.forEach((c) => {
-      const span = ((a1 - a0) * leaves[c]) / total;
-      angle[c] = a + span / 2;
-      if (!rings[depth]) {
-        rings[depth] = [];
-      }
-      rings[depth].push(c);
-      assign(c, a, a + span, depth + 1);
-      a += span;
-    });
-  };
-  // The first branch points straight up, the others follow clockwise.
-  assign(rootId, -Math.PI / 2, (3 * Math.PI) / 2, 0);
-
-  const centers: Positions = { [rootId]: { x: 0, y: 0 } };
-  let inner: Point[] = [centers[rootId]];
-  let outer = 0;
-  let prevStep = NODE_H + FLOWER_GY;
-  rings.forEach((ring) => {
-    const ids = [...ring].sort((a, b) => angle[a] - angle[b]);
-    const step = Math.max(...ids.map((id) => clearance(angle[id])));
-    const base = outer + step / 2 + prevStep / 2 + FLOWER_RING_GAP;
-    const res = placeRingCompact(ids, angle, base, inner);
-    Object.assign(centers, res.centers);
-    inner = Object.values(res.centers);
-    outer = res.far;
-    prevStep = step;
-  });
-  return centers;
+  return cluster(rootId, true, kidsOf).points;
 }
 
 /**
