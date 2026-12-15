@@ -104,7 +104,7 @@ const SNAP_AUTO_PX = 14;
 const ARROW_CLEARANCE = 48;
 const GUIDE_COLOR = "#8fb3ff";
 /** Lowest zoom, low enough to fit a large flower on screen. */
-const MIN_ZOOM = 0.05;
+const MIN_ZOOM = 0.02;
 
 const NEXT_ARROW_STYLE: Record<ArrowStyle, ArrowStyle> = {
   elbow: "curved",
