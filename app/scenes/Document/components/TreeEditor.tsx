@@ -103,6 +103,17 @@ const SNAP_AUTO_PX = 14;
 /** Minimum gap between two nodes for an edge to use their facing sides. */
 const ARROW_CLEARANCE = 48;
 const GUIDE_COLOR = "#8fb3ff";
+/**
+ * Below this zoom, node boxes are too small to read: every node is drawn as
+ * a coloured dot of constant on-screen size instead, as on a skill-tree map.
+ */
+const COMPACT_ZOOM = 0.35;
+/** On-screen dot diameters, in pixels, in the compact view. */
+const DOT_ROOT_PX = 28;
+const DOT_HUB_PX = 18;
+const DOT_LEAF_PX = 11;
+/** On-screen font size of the dot labels, in pixels. */
+const DOT_LABEL_PX = 12;
 /** Lowest zoom, low enough to fit a large flower on screen. */
 const MIN_ZOOM = 0.02;
 
@@ -455,6 +466,30 @@ function straightEdge(pa: Point, pb: Point): string {
     b.y - vy * inside
   }`;
 }
+
+/**
+ * Straight edge between two dots of the compact view, cut at the dot rims.
+ * `ra` and `rb` are the dot radii in world units.
+ */
+function dotEdge(pa: Point, ra: number, pb: Point, rb: number): string {
+  const a = centerOf(pa);
+  const b = centerOf(pb);
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const len = Math.hypot(dx, dy);
+  if (len <= ra + rb) {
+    return `M ${a.x} ${a.y} L ${b.x} ${b.y}`;
+  }
+  const ux = dx / len;
+  const uy = dy / len;
+  return `M ${a.x + ux * ra} ${a.y + uy * ra} L ${b.x - ux * rb} ${
+    b.y - uy * rb
+  }`;
+}
+
+/** Label of a dot in the compact view, shortened to stay on one line. */
+const dotLabel = (text: string) =>
+  text.length > 28 ? `${text.slice(0, 27).trimEnd()}…` : text;
 
 /**
  * Drops exact duplicates (same nodes and same sides). Identical links stack
@@ -1352,6 +1387,22 @@ function TreeEditorInner({
     }));
   };
 
+  /** Zooms back to full size, centred on a node (double-click on a dot). */
+  const zoomToNode = (id: string) => {
+    const el = containerRef.current;
+    const p = positions[id];
+    if (!el || !p) {
+      return;
+    }
+    const c = centerOf(p);
+    setView({
+      x: el.clientWidth / 2 - c.x,
+      y: el.clientHeight / 2 - c.y,
+      scale: 1,
+    });
+    setSelectedId(id);
+  };
+
   const zoomBy = (factor: number) =>
     setView((v) => ({
       ...v,
@@ -1846,6 +1897,25 @@ function TreeEditorInner({
   // non-scaling-stroke cannot undo; overlay strokes are divided by the zoom
   // so guides keep a constant on-screen thickness.
   const k = 1 / view.scale;
+  const compact = view.scale < COMPACT_ZOOM;
+  const rootSet = new Set(tree.rootIds);
+  const isHub = (id: string) => {
+    const node = tree.nodes[id];
+    return (
+      !!node &&
+      !node.collapsed &&
+      node.children.some((c) => positions[c] !== undefined)
+    );
+  };
+  /** Dot radius of a node in the compact view, in world units. */
+  const dotRadius = (id: string) =>
+    ((rootSet.has(id)
+      ? DOT_ROOT_PX
+      : isHub(id)
+        ? DOT_HUB_PX
+        : DOT_LEAF_PX) /
+      2) *
+    k;
   const visibleIds = Object.keys(positions);
   const posOf = (id: string): Point => {
     const p = positions[id];
@@ -1907,7 +1977,9 @@ function TreeEditorInner({
             const pa = posOf(from);
             const pb = posOf(to);
             const { aSide, bSide } = pickSides(pa, pb);
-            const d = routeEdge(pa, aSide, pb, bSide, arrowStyle);
+            const d = compact
+              ? dotEdge(pa, dotRadius(from), pb, dotRadius(to))
+              : routeEdge(pa, aSide, pb, bSide, arrowStyle);
             const active =
               linkMenu?.edge?.from === from && linkMenu?.edge?.to === to;
             return (
@@ -1918,7 +1990,7 @@ function TreeEditorInner({
                   stroke={
                     active ? "rgba(255,255,255,0.9)" : "rgba(255,255,255,0.35)"
                   }
-                  strokeWidth={2}
+                  strokeWidth={compact ? 1.5 * k : 2}
                   markerEnd="url(#tree-arrow)"
                 />
                 {!readOnly && (
@@ -1926,7 +1998,7 @@ function TreeEditorInner({
                     d={d}
                     fill="none"
                     stroke="transparent"
-                    strokeWidth={14}
+                    strokeWidth={compact ? 10 * k : 14}
                     style={{ pointerEvents: "stroke", cursor: "pointer" }}
                     onPointerDown={(e) =>
                       openArrowMenu(e, { edge: { from, to } })
@@ -1941,7 +2013,9 @@ function TreeEditorInner({
             const pa = posOf(l.from);
             const pb = posOf(l.to);
             const sides = effectiveSides(pa, l.fromSide, pb, l.toSide);
-            const d = routeEdge(pa, sides.aSide, pb, sides.bSide, arrowStyle);
+            const d = compact
+              ? dotEdge(pa, dotRadius(l.from), pb, dotRadius(l.to))
+              : routeEdge(pa, sides.aSide, pb, sides.bSide, arrowStyle);
             const active = !!linkMenu && linkMenu.linkId === l.id;
             return (
               <g key={`l-${l.id}`}>
@@ -1951,7 +2025,7 @@ function TreeEditorInner({
                   stroke={
                     active ? "rgba(255,255,255,0.9)" : "rgba(255,255,255,0.35)"
                   }
-                  strokeWidth={2}
+                  strokeWidth={compact ? 1.5 * k : 2}
                   markerEnd="url(#tree-arrow)"
                 />
                 {!readOnly && (
@@ -1959,7 +2033,7 @@ function TreeEditorInner({
                     d={d}
                     fill="none"
                     stroke="transparent"
-                    strokeWidth={14}
+                    strokeWidth={compact ? 10 * k : 14}
                     style={{ pointerEvents: "stroke", cursor: "pointer" }}
                     onPointerDown={(e) => openArrowMenu(e, { linkId: l.id })}
                   />
@@ -2066,7 +2140,10 @@ function TreeEditorInner({
           const isSelected = selectedId === id;
           const isEditing = editingId === id;
           const showHandles =
-            !readOnly && !drag && (hoveredId === id || linking !== null);
+            !readOnly &&
+            !compact &&
+            !drag &&
+            (hoveredId === id || linking !== null);
           const hasChildren = node.children.length > 0;
           // The dragged node paints over its ghost slot, so the capture by the
           // automatic slot is signalled on the node itself.
@@ -2080,6 +2157,55 @@ function TreeEditorInner({
                 setHoveredId((cur) => (cur === id ? null : cur))
               }
             >
+              {compact ? (
+                <CompactNode
+                  style={{ width: NODE_W, height: NODE_H }}
+                  onPointerDown={(e) => onNodePointerDown(id, e)}
+                  onDoubleClick={() => zoomToNode(id)}
+                >
+                  {(() => {
+                    const r = dotRadius(id);
+                    const ring =
+                      capturedByAuto || isSelected || hoveredId === id;
+                    const showLabel =
+                      rootSet.has(id) || isHub(id) || hoveredId === id;
+                    return (
+                      <>
+                        <Dot
+                          title={node.text || t("Untitled")}
+                          style={{
+                            left: NODE_W / 2 - r,
+                            top: NODE_H / 2 - r,
+                            width: 2 * r,
+                            height: 2 * r,
+                            background: nodeColor(node),
+                            boxShadow: ring
+                              ? `0 0 0 ${2 * k}px ${
+                                  capturedByAuto ? GUIDE_COLOR : "#ffffff"
+                                }`
+                              : `0 0 0 ${1 * k}px rgba(0,0,0,0.35)`,
+                          }}
+                        />
+                        {showLabel && (
+                          <DotLabel
+                            style={{
+                              left: NODE_W / 2,
+                              top: NODE_H / 2 + r + 3 * k,
+                              fontSize:
+                                (rootSet.has(id)
+                                  ? DOT_LABEL_PX + 3
+                                  : DOT_LABEL_PX) * k,
+                              fontWeight: rootSet.has(id) ? 700 : 600,
+                            }}
+                          >
+                            {dotLabel(node.text || t("Untitled"))}
+                          </DotLabel>
+                        )}
+                      </>
+                    );
+                  })()}
+                </CompactNode>
+              ) : (
               <NodeBox
                 style={{
                   width: NODE_W,
@@ -2121,10 +2247,12 @@ function TreeEditorInner({
                   <NodeText>{node.text || t("Untitled")}</NodeText>
                 )}
               </NodeBox>
+              )}
 
               {/* Shown on hover or selection only: in a hand-placed map every
                   node is pinned, and permanent badges would clutter it. */}
               {!readOnly &&
+                !compact &&
                 isPinned(node) &&
                 (hoveredId === id || isSelected) && (
                 <PinBadge
@@ -2165,7 +2293,7 @@ function TreeEditorInner({
                   />
                 ))}
 
-              {isSelected && !readOnly && (
+              {isSelected && !readOnly && !compact && (
                 <Toolbar onPointerDown={(e) => e.stopPropagation()}>
                   <StatusRow>
                     {STATUS_ORDER.map((s) => (
@@ -2477,6 +2605,28 @@ const Edges = styled.svg`
 
 const NodePositioner = styled.div`
   position: absolute;
+`;
+
+const CompactNode = styled.div`
+  position: relative;
+  cursor: pointer;
+`;
+
+const Dot = styled.div`
+  position: absolute;
+  border-radius: 50%;
+`;
+
+const DotLabel = styled.div`
+  position: absolute;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  color: #ffffff;
+  line-height: 1.2;
+  pointer-events: none;
+  text-shadow:
+    0 0 3px rgba(0, 0, 0, 0.9),
+    0 0 6px rgba(0, 0, 0, 0.6);
 `;
 
 const NodeBox = styled.div`
